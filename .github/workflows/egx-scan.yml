@@ -1,0 +1,34 @@
+name: EGX VWAP scan
+
+on:
+  schedule:
+    # EGX session Sunday-Thursday 10:00-14:30 Cairo = 08:00-12:30 UTC (Cairo UTC+2).
+    # Every hour during the session + one run after the close.
+    - cron: "5 8-12 * * 0-4"
+    - cron: "45 12 * * 0-4"
+  workflow_dispatch: {}          # "Run workflow" button for a manual run
+
+permissions:
+  contents: write                # to save the alerts state (no duplicate messages)
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Scan and send to Telegram
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python egx_vwap_scanner.py
+      - name: Save the alerts state
+        run: |
+          git config user.name "egx-bot"
+          git config user.email "egx-bot@users.noreply.github.com"
+          git add -f egx_alerts_state.json egx_scan_results.csv 2>/dev/null || true
+          git commit -m "scan $(date -u +%F_%H%M)" || echo "nothing new"
+          git push || true
