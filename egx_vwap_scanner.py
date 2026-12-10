@@ -6,9 +6,9 @@ Daily timeframe, Egyptian stocks (EGX). Rolling VWAP 48 / 84 / 175
 (typical price (H+L+C)/3 x volume over the last N days - same idea as the ULTRA line).
 
 A stock is sent to Telegram when ALL of this happened:
-  1) Rally   : the stock rose 10% .. 30% in 3 months or less (63 trading days),
+  1) Rally   : the stock rose 10% or more (no upper limit) over 1 month or more (no time limit),
                and at the top of the rally the averages were in order: VWAP48 > VWAP84 > VWAP175.
-  2) Break   : after the top, a daily close BELOW VWAP175.
+  2) Break   : after the top, a daily close BELOW all three: VWAP48, VWAP84 and VWAP175.
   3) Base    : after the break, a decline or a sideways move (at least 5 days, no new high).
   4) Trigger : today the close is back ABOVE VWAP48 and the order is back: VWAP48 > VWAP84 > VWAP175.
                (only the first day it happens -> no repeated alerts)
@@ -42,14 +42,15 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "") # empty = found automa
 
 DATA_SOURCE = "yahoo"        # "yahoo" (pip install yfinance) or "tradingview" (pip install tvDatafeed)
 TICKERS_FILE = "tickers.txt" # one EGX code per line (COMI, HRHO, ...). ".CA" is added for Yahoo.
-HISTORY = "2y"               # daily history to download (VWAP175 needs 175+ days)
+HISTORY = "5y"               # daily history to download (VWAP175 needs 175+ days)
 
 VWAP_FAST, VWAP_MID, VWAP_SLOW = 48, 84, 175
 
 RALLY_MIN_PCT = 10.0         # rally of at least 10% ...
-RALLY_MAX_PCT = 30.0         # ... and at most 30%  (None = no upper limit)
-RALLY_MAX_DAYS = 63          # ... in 3 months or less (trading days)
-LOOKBACK_DAYS = 250          # how far back the rally top may be (trading days)
+RALLY_MAX_PCT = None         # no upper limit (10%, 50%, 150% ... all count)
+RALLY_MIN_DAYS = 20          # rally lasts at least ~1 month (trading days) ...
+RALLY_MAX_DAYS = None        # ... no upper limit (1, 2, 3, 4 months or more)
+LOOKBACK_DAYS = 750          # how far back the rally top may be (trading days, ~3 years)
 MIN_BASE_DAYS = 5            # decline / sideways after the break: at least this many days
 MIN_AVG_VOLUME = 0           # skip illiquid stocks: average daily volume (last 20 days) below this
 
@@ -129,37 +130,45 @@ def add_vwaps(df):
 
 # ---------------------------------------------------------------- the pattern
 def find_setup(df):
-    """Steps 1-3 (rally, break of VWAP175, base). Returns a dict or None.
+    """Steps 1-3 (rally, break below VWAP 48/84/175, base). Returns a dict or None.
     Looks at the bars before the last one, so the trigger can be checked on the last bar."""
     n = len(df)
     if n < VWAP_SLOW + 20:
         return None
     t = n - 1
     c, h, l = df["Close"].values, df["High"].values, df["Low"].values
-    v175, order = df["V175"].values, df["ORDER"].values
+    v48, v84, v175 = df["V48"].values, df["V84"].values, df["V175"].values
+    order = df["ORDER"].values
+    # "below all": close under VWAP48, VWAP84 and VWAP175 together
+    vmin = np.fmin(np.fmin(v48, v84), v175)
+    below_all = (~np.isnan(v175)) & (c < vmin)
 
-    # last close below VWAP175 before today
-    below = [i for i in range(max(0, t - LOOKBACK_DAYS), t) if not np.isnan(v175[i]) and c[i] < v175[i]]
+    # last close below all three VWAPs before today
+    below = [i for i in range(max(0, t - LOOKBACK_DAYS), t) if below_all[i]]
     if not below:
         return None
     b_last = below[-1]
 
     # rally top: highest high before the last break, with the averages in order
     start = max(VWAP_SLOW, t - LOOKBACK_DAYS)
-    cands = [i for i in range(start, b_last) if order[i] and c[i] > df["V48"].values[i]]
+    cands = [i for i in range(start, b_last) if order[i] and c[i] > v48[i]]
     if not cands:
         return None
     p = max(cands, key=lambda i: h[i])
 
-    # first close below VWAP175 after the top
-    brk = next((i for i in range(p + 1, b_last + 1) if c[i] < v175[i]), None)
+    # break: first close below all three VWAPs (48, 84, 175) after the top
+    brk = next((i for i in range(p + 1, b_last + 1) if below_all[i]), None)
     if brk is None:
         return None
 
-    # rally: lowest low in the 3 months before the top
-    lo_start = max(0, p - RALLY_MAX_DAYS)
+    # rally start: lowest low since the stock was last below all three VWAPs before the top
+    # (open duration: 1 month, 2, 3, 4 months or more)
+    prev = [i for i in range(max(0, p - LOOKBACK_DAYS), p) if below_all[i]]
+    lo_start = prev[-1] if prev else max(0, p - LOOKBACK_DAYS)
+    if RALLY_MAX_DAYS is not None:
+        lo_start = max(lo_start, p - RALLY_MAX_DAYS)
     lo = lo_start + int(np.argmin(l[lo_start:p + 1]))
-    if lo >= p:
+    if lo >= p or (p - lo) < RALLY_MIN_DAYS:
         return None
     gain = (h[p] / l[lo] - 1.0) * 100.0
     if gain < RALLY_MIN_PCT or (RALLY_MAX_PCT is not None and gain > RALLY_MAX_PCT):
@@ -167,7 +176,6 @@ def find_setup(df):
 
     # base: decline / sideways after the break, until the first close back above VWAP48.
     # It must last long enough and stay below the rally top.
-    v48 = df["V48"].values
     rec = next((i for i in range(brk + 1, t + 1) if c[i] > v48[i]), t)
     base_days = rec - brk
     if base_days < MIN_BASE_DAYS:
@@ -265,12 +273,12 @@ def fmt_trigger(t, i):
     return (f"🟢 <b>{t}</b> - إشارة دخول\n"
             f"الإغلاق {i['close']:.2f} فوق VWAP48 ({i['v48']:.2f}) والمتوسطات مترتبة 48 &gt; 84 &gt; 175\n"
             f"الصعود: +{i['gain']:.1f}% في {i['rally_days']} يوم ({d(i['low_date'])} ← {d(i['top_date'])})\n"
-            f"كسر VWAP175: {d(i['break_date'])} | قاعدة {i['base_days']} يوم | أقل سعر {i['base_low']:.2f}\n"
+            f"كسر المتوسطات 48/84/175: {d(i['break_date'])} | قاعدة {i['base_days']} يوم | أقل سعر {i['base_low']:.2f}\n"
             f"بعيد عن القمة: {i['from_top']:.1f}% | VWAP84 {i['v84']:.2f} | VWAP175 {i['v175']:.2f}")
 
 
 def fmt_watch(t, i):
-    return (f"👀 <b>{t}</b> {i['close']:.2f} | صعد +{i['gain']:.1f}% وكسر 175 يوم {d(i['break_date'])} "
+    return (f"👀 <b>{t}</b> {i['close']:.2f} | صعد +{i['gain']:.1f}% وكسر المتوسطات يوم {d(i['break_date'])} "
             f"| قاعدة {i['base_days']} يوم | VWAP48 {i['v48']:.2f}")
 
 
