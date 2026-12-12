@@ -6,10 +6,10 @@ Daily timeframe, Egyptian stocks (EGX). Rolling VWAP 48 / 84 / 175
 (typical price (H+L+C)/3 x volume over the last N days - same idea as the ULTRA line).
 
 A stock is sent to Telegram when ALL of this happened:
-  1) Rally   : the stock rose 10% or more (no upper limit) over 1 month or more (no time limit),
+  1) Rally   : the stock rose 10% or more (no upper limit) over 1 to 6 months,
                and at the top of the rally the averages were in order: VWAP48 > VWAP84 > VWAP175.
   2) Break   : after the top, a daily close BELOW all three: VWAP48, VWAP84 and VWAP175.
-  3) Base    : after the break, a decline or a sideways move (at least 5 days, no new high).
+  3) Base    : after the break, a decline or a sideways move (at least 5 days, no new high, no re-order).
   4) Trigger : today the close is back ABOVE VWAP48 and the order is back: VWAP48 > VWAP84 > VWAP175.
                (only the first day it happens -> no repeated alerts)
 
@@ -49,7 +49,7 @@ VWAP_FAST, VWAP_MID, VWAP_SLOW = 48, 84, 175
 RALLY_MIN_PCT = 10.0         # rally of at least 10% ...
 RALLY_MAX_PCT = None         # no upper limit (10%, 50%, 150% ... all count)
 RALLY_MIN_DAYS = 20          # rally lasts at least ~1 month (trading days) ...
-RALLY_MAX_DAYS = None        # ... no upper limit (1, 2, 3, 4 months or more)
+RALLY_MAX_DAYS = 126         # ... and at most ~6 months (trading days)
 LOOKBACK_DAYS = 750          # how far back the rally top may be (trading days, ~3 years)
 MIN_BASE_DAYS = 5            # decline / sideways after the break: at least this many days
 MIN_AVG_VOLUME = 0           # skip illiquid stocks: average daily volume (last 20 days) below this
@@ -107,8 +107,22 @@ def download_tradingview(tickers):
     return data
 
 
+def adjust_splits(df):
+    """Yahoo often leaves EGX bonus shares / splits unadjusted: a one-day jump of more than 40%
+    (EGX daily limits are much smaller) is treated as a corporate action and older prices are rescaled."""
+    df = df.copy()
+    r = (df["Close"] / df["Close"].shift(1)).values
+    for i in range(1, len(df)):
+        if r[i] < 0.6 or r[i] > 1.67:
+            k = r[i]
+            df.iloc[:i, df.columns.get_indexer(["Open", "High", "Low", "Close"])] *= k
+            df.iloc[:i, df.columns.get_indexer(["Volume"])] /= k
+    return df
+
+
 def download(tickers):
-    return download_tradingview(tickers) if DATA_SOURCE == "tradingview" else download_yahoo(tickers)
+    data = download_tradingview(tickers) if DATA_SOURCE == "tradingview" else download_yahoo(tickers)
+    return {t: adjust_splits(df.astype(float)) for t, df in data.items()}
 
 
 # ---------------------------------------------------------------- indicators
@@ -131,7 +145,9 @@ def add_vwaps(df):
 # ---------------------------------------------------------------- the pattern
 def find_setup(df):
     """Steps 1-3 (rally, break below VWAP 48/84/175, base). Returns a dict or None.
-    Looks at the bars before the last one, so the trigger can be checked on the last bar."""
+    Uses the MOST RECENT cycle: the last up-phase (order 48>84>175 and close > VWAP48) before today,
+    the first close below all three VWAPs after it, and no re-order since then (the base).
+    The trigger itself is checked on the last bar."""
     n = len(df)
     if n < VWAP_SLOW + 20:
         return None
@@ -139,43 +155,34 @@ def find_setup(df):
     c, h, l = df["Close"].values, df["High"].values, df["Low"].values
     v48, v84, v175 = df["V48"].values, df["V84"].values, df["V175"].values
     order = df["ORDER"].values
-    # "below all": close under VWAP48, VWAP84 and VWAP175 together
     vmin = np.fmin(np.fmin(v48, v84), v175)
-    below_all = (~np.isnan(v175)) & (c < vmin)
+    below_all = (~np.isnan(v175)) & (c < vmin)          # close under 48, 84 and 175 together
+    up = order & (c > v48)                               # averages in order and price above VWAP48
+    first = max(VWAP_SLOW, t - LOOKBACK_DAYS)
 
-    # last close below all three VWAPs before today
-    below = [i for i in range(max(0, t - LOOKBACK_DAYS), t) if below_all[i]]
-    if not below:
+    # end of the last up-phase before today
+    q = next((i for i in range(t - 1, first - 1, -1) if up[i]), None)
+    if q is None:
         return None
-    b_last = below[-1]
-
-    # rally top: highest high before the last break, with the averages in order
-    start = max(VWAP_SLOW, t - LOOKBACK_DAYS)
-    cands = [i for i in range(start, b_last) if order[i] and c[i] > v48[i]]
-    if not cands:
-        return None
-    p = max(cands, key=lambda i: h[i])
-
-    # break: first close below all three VWAPs (48, 84, 175) after the top
-    brk = next((i for i in range(p + 1, b_last + 1) if below_all[i]), None)
+    # break: first close below all three VWAPs after that up-phase (and before today)
+    brk = next((i for i in range(q + 1, t) if below_all[i]), None)
     if brk is None:
         return None
-
-    # rally start: lowest low since the stock was last below all three VWAPs before the top
-    # (open duration: 1 month, 2, 3, 4 months or more)
-    prev = [i for i in range(max(0, p - LOOKBACK_DAYS), p) if below_all[i]]
-    lo_start = prev[-1] if prev else max(0, p - LOOKBACK_DAYS)
-    if RALLY_MAX_DAYS is not None:
-        lo_start = max(lo_start, p - RALLY_MAX_DAYS)
-    lo = lo_start + int(np.argmin(l[lo_start:p + 1]))
+    # start of that up-phase = last close below all three before it
+    s0 = next((i for i in range(q - 1, first - 1, -1) if below_all[i]), first)
+    # rally top = highest high of the up-phase; rally start = lowest low before the top
+    p = s0 + int(np.argmax(h[s0:q + 1]))
+    lo = s0 + int(np.argmin(l[s0:p + 1]))
     if lo >= p or (p - lo) < RALLY_MIN_DAYS:
+        return None
+    if RALLY_MAX_DAYS is not None and (p - lo) > RALLY_MAX_DAYS:
         return None
     gain = (h[p] / l[lo] - 1.0) * 100.0
     if gain < RALLY_MIN_PCT or (RALLY_MAX_PCT is not None and gain > RALLY_MAX_PCT):
         return None
 
-    # base: decline / sideways after the break, until the first close back above VWAP48.
-    # It must last long enough and stay below the rally top.
+    # base: decline / sideways from the break until today (no re-order in between, by construction)
+    # (the decline / sideways part ends at the first close back above VWAP48)
     rec = next((i for i in range(brk + 1, t + 1) if c[i] > v48[i]), t)
     base_days = rec - brk
     if base_days < MIN_BASE_DAYS:
