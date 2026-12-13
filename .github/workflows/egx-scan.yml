@@ -3,9 +3,8 @@ name: EGX VWAP scan
 on:
   schedule:
     # EGX session Sunday-Thursday 10:00-14:30 Cairo = 08:00-12:30 UTC (Cairo UTC+2).
-    # Every hour during the session + one run after the close.
-    - cron: "5 8-12 * * 0-4"
-    - cron: "45 12 * * 0-4"
+    # Every 30 minutes during the session (10:17 ... 14:47 Cairo), away from the busy top of the hour.
+    - cron: "17,47 8-12 * * 0-4"
   workflow_dispatch: {}          # "Run workflow" button for a manual run
 
 permissions:
