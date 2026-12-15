@@ -9,7 +9,7 @@ A stock is sent to Telegram when ALL of this happened:
   1) Rally   : the stock rose 10% or more (no upper limit) over 1 to 6 months,
                and at the top of the rally the averages were in order: VWAP48 > VWAP84 > VWAP175.
   2) Break   : after the top, a daily close BELOW all three: VWAP48, VWAP84 and VWAP175.
-  3) Base    : after the break, a decline or a sideways move (at least 5 days, no new high, no re-order).
+  3) Base    : after the break (within the last 3 months), a decline or a sideways move (at least 5 days, no new high, no re-order).
   4) Trigger : today the close is back ABOVE VWAP48 and the order is back: VWAP48 > VWAP84 > VWAP175.
                (only the first day it happens -> no repeated alerts)
 
@@ -52,6 +52,7 @@ RALLY_MIN_DAYS = 20          # rally lasts at least ~1 month (trading days) ...
 RALLY_MAX_DAYS = 126         # ... and at most ~6 months (trading days)
 LOOKBACK_DAYS = 750          # how far back the rally top may be (trading days, ~3 years)
 MIN_BASE_DAYS = 5            # decline / sideways after the break: at least this many days
+MAX_BREAK_AGE_DAYS = 63      # the break must be within the last ~3 months (trading days; None = no limit)
 MIN_AVG_VOLUME = 0           # skip illiquid stocks: average daily volume (last 20 days) below this
 
 STATE_FILE = "egx_alerts_state.json"   # remembers what was already sent (no duplicates)
@@ -167,6 +168,10 @@ def find_setup(df):
     # break: first close below all three VWAPs after that up-phase (and before today)
     brk = next((i for i in range(q + 1, t) if below_all[i]), None)
     if brk is None:
+        return None
+    if MAX_BREAK_AGE_DAYS is not None and (
+            (t - brk) > MAX_BREAK_AGE_DAYS or
+            (df.index[t] - df.index[brk]).days > MAX_BREAK_AGE_DAYS * 7 / 5 + 3):   # also calendar days (gaps in data)
         return None
     # start of that up-phase = last close below all three before it
     s0 = next((i for i in range(q - 1, first - 1, -1) if below_all[i]), first)
@@ -351,9 +356,13 @@ def scan(send=True, watch=False):
             save_state(state)
     elif triggers:
         save_state(state)
-    if send and watch and watches:
-        tg_send("👀 <b>EGX - تحت المراقبة</b> (صعد وكسر 175، مستني يرجع فوق 48)\n\n" +
-                "\n".join(fmt_watch(t, i) for t, i in sorted(watches, key=lambda x: -x[1]["gain"])))
+    today = cairo_now().strftime("%Y-%m-%d")
+    if send and watches and (watch or state.get("_watch_day") != today):   # watch list: once a day
+        if tg_send(f"👀 <b>EGX - الأسهم تحت المراقبة</b> ({len(watches)} سهم)\n"
+                   "صعدت وكسرت المتوسطات وعملت قاعدة - مستنية ترجع فوق VWAP48\n\n" +
+                   "\n".join(fmt_watch(t, i) for t, i in sorted(watches, key=lambda x: -x[1]["gain"]))):
+            state = {**load_state(), **{k: v for k, v in state.items()}, "_watch_day": today}
+            save_state(state)
     print(f"Triggers: {len(triggers)} new | watch list: {len(watches)}")
     return triggers, watches
 
